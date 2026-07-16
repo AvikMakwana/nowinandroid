@@ -44,9 +44,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -183,6 +183,72 @@ internal fun Orientation.valueOf(intOffset: IntOffset) = when (this) {
     Orientation.Vertical -> intOffset.y
 }
 
+private fun ScrollbarTrack.thumbSizePx(
+    state: ScrollbarState,
+    minThumbSizePx: Float,
+) = max(
+    a = state.thumbSizePercent * size,
+    b = minThumbSizePx,
+)
+
+private fun ScrollbarTrack.thumbTrackSizePx(
+    state: ScrollbarState,
+    thumbSizePx: Float,
+) = when (state.thumbTrackSizePercent) {
+    0f -> size
+    else -> (size - thumbSizePx) / state.thumbTrackSizePercent
+}
+
+private fun ScrollbarTrack.thumbTravelPercent(
+    state: ScrollbarState,
+    interactionThumbTravelPercent: Float,
+) = max(
+    a = min(
+        a = when {
+            interactionThumbTravelPercent.isNaN() -> state.thumbMovedPercent
+            else -> interactionThumbTravelPercent
+        },
+        b = state.thumbTrackSizePercent,
+    ),
+    b = 0f,
+)
+
+private fun ScrollbarTrack.thumbMovedPx(
+    state: ScrollbarState,
+    minThumbSizePx: Float,
+    interactionThumbTravelPercent: Float,
+): Float {
+    val thumbSizePx = thumbSizePx(
+        state = state,
+        minThumbSizePx = minThumbSizePx,
+    )
+    val trackSizePx = thumbTrackSizePx(
+        state = state,
+        thumbSizePx = thumbSizePx,
+    )
+    return trackSizePx * thumbTravelPercent(
+        state = state,
+        interactionThumbTravelPercent = interactionThumbTravelPercent,
+    )
+}
+
+private fun ScrollbarTrack.thumbBounds(
+    state: ScrollbarState,
+    minThumbSizePx: Float,
+    interactionThumbTravelPercent: Float,
+): ClosedFloatingPointRange<Float> {
+    val thumbMovedPx = thumbMovedPx(
+        state = state,
+        minThumbSizePx = minThumbSizePx,
+        interactionThumbTravelPercent = interactionThumbTravelPercent,
+    )
+    val thumbSizePx = thumbSizePx(
+        state = state,
+        minThumbSizePx = minThumbSizePx,
+    )
+    return thumbMovedPx..(thumbMovedPx + thumbSizePx)
+}
+
 /**
  * A Composable for drawing a scrollbar
  * @param orientation the scroll direction of the scrollbar
@@ -203,10 +269,13 @@ fun Scrollbar(
     onThumbMoved: ((Float) -> Unit)? = null,
     thumb: @Composable () -> Unit,
 ) {
+    val minThumbSizePx = with(LocalDensity.current) { minThumbSize.toPx() }
+
     // Using Offset.Unspecified and Float.NaN instead of null
     // to prevent unnecessary boxing of primitives
     var pressedOffset by remember { mutableStateOf(Offset.Unspecified) }
     var draggedOffset by remember { mutableStateOf(Offset.Unspecified) }
+    var dragThumbOffset by remember { mutableFloatStateOf(Float.NaN) }
 
     // Used to immediately show drag feedback in the UI while the scrolling implementation
     // catches up
@@ -266,15 +335,27 @@ fun Scrollbar(
                     val start = DragInteraction.Start()
                     dragInteraction = start
                     interactionSource?.tryEmit(start)
+                    val pointerPosition = orientation.valueOf(offset)
+                    val thumbBounds = track.thumbBounds(
+                        state = state,
+                        minThumbSizePx = minThumbSizePx,
+                        interactionThumbTravelPercent = interactionThumbTravelPercent,
+                    )
+                    dragThumbOffset = when (pointerPosition) {
+                        in thumbBounds -> pointerPosition - thumbBounds.start
+                        else -> 0f
+                    }
                     draggedOffset = offset
                 }
                 val onDragEnd: () -> Unit = {
                     dragInteraction?.let { interactionSource?.tryEmit(DragInteraction.Stop(it)) }
                     draggedOffset = Offset.Unspecified
+                    dragThumbOffset = Float.NaN
                 }
                 val onDragCancel: () -> Unit = {
                     dragInteraction?.let { interactionSource?.tryEmit(DragInteraction.Cancel(it)) }
                     draggedOffset = Offset.Unspecified
+                    dragThumbOffset = Float.NaN
                 }
                 val onDrag: (change: PointerInputChange, dragAmount: Float) -> Unit =
                     onDrag@{ _, delta ->
@@ -311,28 +392,15 @@ fun Scrollbar(
         Layout(content = { thumb() }) { measurables, constraints ->
             val measurable = measurables.first()
 
-            val thumbSizePx = max(
-                a = state.thumbSizePercent * track.size,
-                b = minThumbSize.toPx(),
+            val thumbSizePx = track.thumbSizePx(
+                state = state,
+                minThumbSizePx = minThumbSizePx,
             )
-
-            val trackSizePx = when (state.thumbTrackSizePercent) {
-                0f -> track.size
-                else -> (track.size - thumbSizePx) / state.thumbTrackSizePercent
-            }
-
-            val thumbTravelPercent = max(
-                a = min(
-                    a = when {
-                        interactionThumbTravelPercent.isNaN() -> state.thumbMovedPercent
-                        else -> interactionThumbTravelPercent
-                    },
-                    b = state.thumbTrackSizePercent,
-                ),
-                b = 0f,
+            val thumbMovedPx = track.thumbMovedPx(
+                state = state,
+                minThumbSizePx = minThumbSizePx,
+                interactionThumbTravelPercent = interactionThumbTravelPercent,
             )
-
-            val thumbMovedPx = trackSizePx * thumbTravelPercent
 
             val y = when (orientation) {
                 Horizontal -> 0
@@ -377,8 +445,18 @@ fun Scrollbar(
             }
 
             var currentThumbMovedPercent = state.thumbMovedPercent
+            val pointerPosition = orientation.valueOf(pressedOffset)
+            if (pointerPosition in track.thumbBounds(
+                    state = state,
+                    minThumbSizePx = minThumbSizePx,
+                    interactionThumbTravelPercent = interactionThumbTravelPercent,
+                )
+            ) {
+                return@collect
+            }
+
             val destinationThumbMovedPercent = track.thumbPosition(
-                dimension = orientation.valueOf(pressedOffset),
+                dimension = pointerPosition,
             )
             val isPositive = currentThumbMovedPercent < destinationThumbMovedPercent
             val delta = SCROLLBAR_PRESS_DELTA_PCT * if (isPositive) 1f else -1f
@@ -409,8 +487,12 @@ fun Scrollbar(
                 interactionThumbTravelPercent = Float.NaN
                 return@collect
             }
+            val thumbOffset = when {
+                dragThumbOffset.isNaN() -> 0f
+                else -> dragThumbOffset
+            }
             val currentTravel = track.thumbPosition(
-                dimension = orientation.valueOf(draggedOffset),
+                dimension = orientation.valueOf(draggedOffset) - thumbOffset,
             )
             onThumbMoved(currentTravel)
             interactionThumbTravelPercent = currentTravel
